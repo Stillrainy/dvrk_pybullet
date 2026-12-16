@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Johns Hopkins University
 import os
 import socket
+import time
 
 import numpy as np
 import pytest
@@ -51,3 +52,48 @@ def test_unixfd_sink_reports_busy_abstract_socket():
     finally:
         sink.close()
         blocker.close()
+
+
+def test_shared_camera_pool_does_not_overwrite_retained_frames(tmp_path):
+    options = CameraOptions(
+        renderer="moderngl", socket_path=tmp_path / "pool.sock", width=16, height=12
+    )
+    sink = UnixFdVideoSink(options)
+    gst = sink.Gst
+    receiver = gst.parse_launch(
+        f"unixfdsrc socket-path={options.socket_path} ! appsink name=reader sync=false async=false"
+    )
+    reader = receiver.get_by_name("reader")
+    held = []
+
+    class Camera:
+        @staticmethod
+        def capture_into(value, output):
+            output[:] = bytes([value]) * len(output)
+
+    try:
+        sink.start()
+        if not hasattr(sink.GstAllocators, "ShmAllocator"):
+            pytest.skip("GStreamer shared memory allocator unavailable")
+        receiver.set_state(gst.State.PLAYING)
+        assert receiver.get_state(gst.SECOND)[1] == gst.State.PLAYING
+        for i in range(sink._POOL_LIMIT):
+            assert sink.push_rendered(Camera, i, 0)
+            sample = reader.emit("try-pull-sample", gst.SECOND)
+            assert sample is not None
+            held.append(sample)
+        assert not sink.push_rendered(Camera, 42, 0)
+        for i, sample in enumerate(held):
+            buffer = sample.get_buffer()
+            assert buffer.extract_dup(0, 16 * 12 * 4) == bytes([i]) * (16 * 12 * 4)
+        # Client releases arrive over the socket asynchronously.
+        del held[0]
+        deadline = time.monotonic() + 1
+        while not sink.push_rendered(Camera, 42, 0):
+            assert time.monotonic() < deadline
+            time.sleep(0.005)
+        assert held[0].get_buffer().extract_dup(0, 1) == bytes([1])
+    finally:
+        held.clear()
+        receiver.set_state(gst.State.NULL)
+        sink.close()
