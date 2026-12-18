@@ -54,6 +54,60 @@ def test_unixfd_sink_reports_busy_abstract_socket():
         blocker.close()
 
 
+def test_push_rendered_without_pool_falls_back_to_capture_and_push(tmp_path):
+    options = CameraOptions(
+        renderer="moderngl", socket_path=tmp_path / "fallback.sock", width=16, height=12
+    )
+    sink = UnixFdVideoSink(options)
+
+    class PreShmAllocators:
+        """GStreamer before 1.24: everything except ShmAllocator."""
+
+        def __getattr__(self, name, allocators=sink.GstAllocators):
+            if name == "ShmAllocator":
+                raise AttributeError(name)
+            return getattr(allocators, name)
+
+    sink.GstAllocators = PreShmAllocators()
+    gst = sink.Gst
+    receiver = gst.parse_launch(
+        f"unixfdsrc socket-path={options.socket_path} ! appsink name=reader sync=false async=false"
+    )
+    reader = receiver.get_by_name("reader")
+    captured, pushed = [], []
+    push = sink.push
+    sink.push = lambda frame: (pushed.append(frame), push(frame))
+
+    class Camera:
+        @staticmethod
+        def capture_into(pose, output):
+            raise AssertionError("the pooled path must not run without a pool")
+
+        @staticmethod
+        def capture(pose, timestamp):
+            captured.append((pose, timestamp))
+            rgba = np.full((12, 16, 4), [10, 20, 30, 255], dtype=np.uint8)
+            return VideoFrame(rgba, timestamp, 7)
+
+    try:
+        sink.start()
+        assert sink._pool is None
+        receiver.set_state(gst.State.PLAYING)
+        assert receiver.get_state(gst.SECOND)[1] == gst.State.PLAYING
+        pose = object()
+        assert sink.push_rendered(Camera, pose, 1.25) is True
+        assert captured == [(pose, 1.25)]
+        assert [(frame.sequence, frame.simulation_time) for frame in pushed] == [(7, 1.25)]
+        assert sink.frames_pushed == 1
+        sample = reader.emit("try-pull-sample", gst.SECOND)
+        assert sample is not None
+        pixels = sample.get_buffer().extract_dup(0, 16 * 12 * 4)
+        assert pixels == bytes([10, 20, 30, 255]) * (16 * 12)
+    finally:
+        receiver.set_state(gst.State.NULL)
+        sink.close()
+
+
 def test_shared_camera_pool_does_not_overwrite_retained_frames(tmp_path):
     options = CameraOptions(
         renderer="moderngl", socket_path=tmp_path / "pool.sock", width=16, height=12
